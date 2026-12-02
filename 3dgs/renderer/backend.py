@@ -3,6 +3,9 @@
 from functools import partial
 from importlib.metadata import version
 
+import torch
+
+from models.gaussian_model import render_parameters
 from renderer import gsplat_2dgs_renderer, gsplat_renderer, inria_2dgs_renderer
 
 
@@ -20,6 +23,24 @@ def get_renderer(representation, rasterizer):
     if rasterizer == "inria" and representation == "2dgs":
         return inria_2dgs_renderer.render
     raise ValueError(f"Unsupported representation and rasterizer: {representation}, {rasterizer}")
+
+
+def render_gaussians(
+    gaussians, T_co, K, width, height, sh_degree=0, *, rasterize,
+    appearance=None, embed_index=None, **render_options,
+):
+    colors = None
+    if appearance is not None:
+        camera_center = -(T_co[:3, :3].T @ T_co[:3, 3])
+        dirs = gaussians["means"][None] - camera_center
+        embed_ids = None if embed_index is None else torch.tensor([embed_index], device=dirs.device)
+        residual = appearance(gaussians["features"], embed_ids, dirs)
+        colors = (gaussians["colors"][None] + residual).sigmoid()
+        sh_degree = None
+    return rasterize(
+        render_parameters(gaussians, colors), T_co, K, width, height,
+        sh_degree=sh_degree, **render_options,
+    )
 
 
 def rasterizer_version(rasterizer):

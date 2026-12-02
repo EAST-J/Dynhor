@@ -7,12 +7,15 @@ from tempfile import TemporaryDirectory
 import numpy as np
 import torch
 
-from models.gaussian_model import render_parameters
-from renderer.backend import get_renderer, rasterizer_version, uses_integer_pixel_centers
+from renderer.backend import get_renderer, rasterizer_version, render_gaussians, uses_integer_pixel_centers
 
 
 DEFAULT_VOXEL_SIZE = 0.001
 DEFAULT_SDF_TRUNC = 0.004
+
+
+class EmptyMeshError(ValueError):
+    """The fused depth maps did not produce a surface."""
 
 
 def _depth_normals(depth, K):
@@ -38,9 +41,9 @@ def _depth_normals(depth, K):
 @torch.no_grad()
 def export_mesh(
     gaussians, dataset, train_ids, output_dir, *, sh_degree=0, pose_refiner=None, frame_ids=None,
-    representation="3dgs", rasterizer="gsplat", depth_mode=None,
+    representation="3dgs", rasterizer="gsplat", depth_mode=None, appearance=None,
     alpha_threshold=0.5, depth_max=0.70,
-    voxel_size=DEFAULT_VOXEL_SIZE, sdf_trunc=DEFAULT_SDF_TRUNC,
+    voxel_size=DEFAULT_VOXEL_SIZE, sdf_trunc=DEFAULT_SDF_TRUNC, save_frames=True, length_unit="meters",
 ):
     """Export a canonical PLY and per-frame depth, normals and camera matrices.
 
@@ -48,7 +51,8 @@ def export_mesh(
     rows correspond to train_ids. frame_ids can select a subset for fusion.
     The dataset must use the chosen rasterizer's pixel-center convention.
     Depth defaults to expected for 3DGS and median for 2DGS.
-    All length arguments and saved depths are in meters.
+    Length arguments and saved depths use the dataset scale. Set save_frames=False
+    to write only the mesh.
     """
     if not 0 <= alpha_threshold <= 1:
         raise ValueError("The mesh alpha threshold must lie in [0, 1]")
@@ -80,7 +84,6 @@ def export_mesh(
     import open3d as o3d
 
     device = gaussians["means"].device
-    params = render_parameters(gaussians)
     integration = o3d.pipelines.integration
     volume = integration.ScalableTSDFVolume(
         voxel_length=voxel_size, sdf_trunc=sdf_trunc,
@@ -88,10 +91,13 @@ def export_mesh(
     )
     output_dir = Path(output_dir)
     output_dir.parent.mkdir(parents=True, exist_ok=True)
+    # Keep the existing HO3D export keys for consumers of metric depth.
+    unit_suffix = "_m" if length_unit == "meters" else ""
+    depth_key = f"depth{unit_suffix}"
     metadata = {
         "mesh": "mesh.ply",
-        "mesh_coordinates": "canonical object coordinates in meters",
-        "depth": "depth_m is filtered camera Z in meters; zero is invalid",
+        "mesh_coordinates": f"canonical object coordinates in {length_unit}",
+        "depth": f"{depth_key} is filtered camera Z in {length_unit}; zero is invalid",
         "normal": "normals_camera are depth-derived camera-facing unit vectors in pinhole camera axes; [0, 0, 0] is invalid",
         "pose": "T_co maps canonical object points to pinhole camera coordinates",
         "intrinsics": (
@@ -105,26 +111,29 @@ def export_mesh(
         "depth_mode": depth_mode,
         "sh_degree": sh_degree,
         "alpha_threshold": alpha_threshold,
-        "depth_max_m": depth_max,
-        "voxel_size_m": voxel_size,
-        "sdf_trunc_m": sdf_trunc,
+        f"depth_max{unit_suffix}": depth_max,
+        f"voxel_size{unit_suffix}": voxel_size,
+        f"sdf_trunc{unit_suffix}": sdf_trunc,
         "frames": [],
     }
+    if appearance is not None:
+        metadata["appearance_embedding"] = "zero"
     if integer_pixel_centers and rasterizer.startswith("gsplat"):
         metadata["intrinsics"] += ". The GSplat wrapper adds 0.5 to the rasterization principal point"
     # Stage the complete export before publishing results at the requested path.
     with TemporaryDirectory(dir=output_dir.parent) as staging:
         staging = Path(staging)
-        (staging / "frames").mkdir()
+        if save_frames:
+            (staging / "frames").mkdir()
         for frame_id in frame_ids:
             frame = dataset[dataset_index[frame_id]]
             height, width = frame["rgb"].shape[:2]
             T_co = frame["T_co"].to(device)
             if pose_refiner is not None:
                 T_co = pose_refiner(T_co, train_index[frame_id])
-            image, alpha, info = rasterize(
-                params, T_co, frame["K"].to(device), width, height,
-                sh_degree=sh_degree, render_mode="RGB+ED",
+            image, alpha, info = render_gaussians(
+                gaussians, T_co, frame["K"].to(device), width, height,
+                sh_degree=sh_degree, rasterize=rasterize, appearance=appearance, render_mode="RGB+ED",
             )
             z = info["median_depth"] if depth_mode == "median" else image[..., 3]
             visible = frame["visible_mask"].to(device)
@@ -135,17 +144,18 @@ def export_mesh(
             K_open3d = K.astype(np.float64)
             if not integer_pixel_centers:
                 K_open3d[:2, 2] -= 0.5
-            normals = _depth_normals(depth, K_open3d)
-            path = Path("frames") / f"{frame_id}.npz"
-            np.savez_compressed(staging / path, depth_m=depth, normals_camera=normals,
-                                K=K, K_open3d=K_open3d, T_co=extrinsic)
             valid_pixels = int(np.count_nonzero(depth))
-            metadata["frames"].append({
-                "frame_id": frame_id,
-                "path": path.as_posix(),
-                "visible_pixels": int(frame["visible_mask"].sum().item()),
-                "valid_depth_pixels": valid_pixels,
-            })
+            if save_frames:
+                normals = _depth_normals(depth, K_open3d)
+                path = Path("frames") / f"{frame_id}.npz"
+                np.savez_compressed(staging / path, normals_camera=normals, K=K, K_open3d=K_open3d,
+                                    T_co=extrinsic, **{depth_key: depth})
+                metadata["frames"].append({
+                    "frame_id": frame_id,
+                    "path": path.as_posix(),
+                    "visible_pixels": int(frame["visible_mask"].sum().item()),
+                    "valid_depth_pixels": valid_pixels,
+                })
             if valid_pixels:
                 camera = o3d.camera.PinholeCameraIntrinsic(
                     width, height, K_open3d[0, 0], K_open3d[1, 1], K_open3d[0, 2], K_open3d[1, 2],
@@ -159,11 +169,16 @@ def export_mesh(
 
         mesh = volume.extract_triangle_mesh()
         if not mesh.has_triangles():
-            raise ValueError("TSDF produced an empty mesh. Check the selected views and depth filters.")
+            raise EmptyMeshError("TSDF produced an empty mesh. Check the selected views and depth filters.")
         mesh.compute_vertex_normals()
         mesh_path = staging / metadata["mesh"]
         if not o3d.io.write_triangle_mesh(str(mesh_path), mesh):
             raise OSError(f"Could not write TSDF mesh to {output_dir / mesh_path.name}")
+        output_mesh = output_dir / mesh_path.name
+        if not save_frames:
+            output_dir.mkdir(exist_ok=True)
+            mesh_path.replace(output_mesh)
+            return output_mesh
         metadata["mesh_vertices"] = len(mesh.vertices)
         metadata["mesh_triangles"] = len(mesh.triangles)
         (staging / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
@@ -178,7 +193,7 @@ def export_mesh(
         for entry in metadata["frames"]:
             path = Path(entry["path"])
             (staging / path).replace(output_dir / path)
-        mesh_path.replace(output_dir / mesh_path.name)
+        mesh_path.replace(output_mesh)
         for frame_id in previous_frames.difference(frame_ids):
             (frames_dir / Path(f"{frame_id}.npz").name).unlink(missing_ok=True)
         (staging / "metadata.json").replace(metadata_path)

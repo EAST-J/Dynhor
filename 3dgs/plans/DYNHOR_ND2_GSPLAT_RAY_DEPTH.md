@@ -83,7 +83,7 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=3 OMP_NUM_THREADS=8 PYTHONPATH
   "$py" -u 3dgs/train.py \
   --data-root /tmp/dynhor-nd2-synthetic.VRvSiWwu --sequence ND2 --downscale 1 \
   --start-idx 0 --end-idx 97 --frame-step 1 --val-ids \
-  --representation 2dgs --rasterizer gsplat-ray --sh-degree 0 --num-points 2000 --seed 0 \
+  --representation 2dgs --rasterizer gsplat-ray --no-pose-opt --sh-degree 0 --num-points 2000 --seed 0 \
   --densify --means-lr-final-ratio 1 --steps 30000 \
   --normal-loss-weight 0.05 --normal-loss-start 7000 \
   --distortion-loss-weight 0.15 --distortion-loss-start 3000 \
@@ -213,3 +213,43 @@ bash "$run/reproduce.sh" compare-center
 MC6 复现了优化后表面误差降低、使用原始外参的留出指标下降这一趋势。
 同时，可见模板覆盖率下降了 1.18 个百分点，说明几何误差和覆盖率需要一起比较。
 [MC6 训练命令](../exps/mc6_real_gsplat_ray_pose_20261201/train_pair.sh) · [固定位姿 mesh](../exps/mc6_real_gsplat_ray_pose_20261201/fixed/mesh_export/mesh.ply) · [优化位姿 mesh](../exps/mc6_real_gsplat_ray_pose_20261201/pose_opt/mesh_export/mesh.ply) · [完整 MC6 指标](../exps/mc6_real_gsplat_ray_pose_20261201/comparison.json)
+
+### MC6 从头优化与剩余伪影
+
+在相同 50 帧、SH3、30k 和 `gsplat-ray` 下，从第一步开启位姿优化相较 7k 后开启，
+mesh 到模板的 P50 / P90 由 2.58 / 10.79 mm 降至 2.28 / 8.49 mm，
+47 个共同有效视角的大面平面残差 P90 由 3.58 mm 降至 2.37 mm，5 mm 覆盖率
+由 83.05% 降至 82.18%。新 GSplat 训练据此默认从第一步开启。该对照改变的是
+开启时机和累计更新步数。 [正反面灰模](../exps/mc6_real_gsplat_ray_pose_sh3_from_start_all50_20261202/pose_schedule_mesh_faces.png) · [完整指标](../exps/mc6_real_gsplat_ray_pose_sh3_from_start_all50_20261202/pose_schedule_comparison.json)
+
+现成的 CoTracker 轨迹给出了独立于 Dynhor 光度损失的相对位姿诊断。
+取相隔 8 个原始帧的 23 个有足够基线的帧对，只统计两端可见且落在腐蚀后的物体掩码内的
+43,478 条匹配。用各方法自己的内参和外参计算 Sampson 距离的平方根，标注、
+7k 后优化、从头优化、已有 NeuS 100k 位姿的汇总 P50 / P90 分别为
+2.41 / 7.12、0.79 / 2.77、0.64 / 2.03、0.46 / 1.51 px。
+这衡量的是这些可见短基线帧对的相对对齐，受轨迹误差影响，对全局尺度和共同刚体变换不敏感。
+Dynhor 训练中未使用这些轨迹，NeuS 历史运行的匹配数据来源未完整复核。
+[轨迹诊断](../exps/mc6_real_gsplat_ray_pose_sh3_from_start_all50_20261202/track_pose_diagnostic.json)
+
+从头优化后，单帧大面仍会弯折。刚体变换只会移动深度点组，无法消除同一张深度图内部
+相对最佳拟合平面的起伏。之前的 SH0 诊断，在相同外参、像素支持与 TSDF 参数下
+用模板射线深度替换渲染深度，融合 P90 由 9.41 mm 降到 0.09 mm。
+这定位了融合前的深度形变，早期位姿误差、光照与遮挡仍可通过训练影响该形变。
+纸盒转动时相对灯光改变，SH3 以视向为输入，无法显式表示手影、帧间曝光和物体相对灯光的变化。
+[深度与融合对照](../exps/mc6_real_gsplat_ray_pose_20261201/artifact_analysis/mesh_faces.png) · [Ref-NeRF](https://openaccess.thecvf.com/content/CVPR2022/html/Verbin_Ref-NeRF_Structured_View-Dependent_Appearance_for_Neural_Radiance_Fields_CVPR_2022_paper.html)
+
+HO-3D v3 的标注来自自动优化。HOnnotate 原论文单相机与多相机标注的物体平均
+mesh 差异为 4.5 mm，这是不同设置间的差异，MC6 单序列的绝对位姿误差仍未知。
+原版 2DGS 在已标定的 DTU 上报告 0.80 mm Chamfer，NeuS 为 0.84 mm。
+这说明高斯表面能在该设置下达到类似精度，论文数据也未建立两种方法对同等位姿噪声的敏感度排序。
+PoRF 在 DTU 的 NeuS 系位姿消融中，直接联合优化将旋转误差由 0.65° 降至 0.38°，
+平移误差却由 1.03 mm 升至 2.67 mm，加入共享残差和对极约束后为 0.14° 和 1.02 mm。
+[HO-3D v3](https://arxiv.org/html/2107.00887) · [HOnnotate 表 3](https://openaccess.thecvf.com/content_CVPR_2020/papers/Hampali_HOnnotate_A_Method_for_3D_Annotation_of_Hand_and_Object_CVPR_2020_paper.pdf#page=8) · [2DGS 表 1](https://arxiv.org/html/2403.17888#S6) · [PoRF 表 6](https://arxiv.org/html/2310.07449#A1.SS5)
+
+本仓库的 MC6 NeuS 对照用估计位姿文件初始化，训练目标配置了对应重投影、单目法线
+和 Eikonal，且预算为 100k。比较表征时应使用共同的冻结外参、帧和监督。
+当前 GSplat 的优先改进是用可信物体匹配约束相对位姿，弱约束绝对漂移与尺度，
+并用未参与优化的帧对衡量对齐。若对齐变好但大面仍起伏，再在同一组冻结位姿下
+验证跨视角深度或法线一致性。3R-GS 使用共享位姿残差和早期对极损失，
+PGSR 则在 2DGS 上验证了多视图一致性对几何的增益。
+[NeuS MC6 配置](../../NeuS/ho3d_confs_new/exp_MC6.conf) · [3R-GS](https://arxiv.org/html/2504.04294v1) · [PGSR 多视角消融](https://arxiv.org/html/2406.06521)

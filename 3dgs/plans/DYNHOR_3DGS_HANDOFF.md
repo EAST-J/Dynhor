@@ -14,7 +14,7 @@
 | --- | --- |
 | [datasets/hoi_dataset.py](../datasets/hoi_dataset.py) | 在排序后的 RGB 列表上应用 `[start_idx:end_idx:step]`，再按原始帧号匹配 `train.txt` 中的有效 GT、RGB 和 `sam_seg`。返回 `frame_id`、RGB、像素内参 `K`、`T_co`、可见物体与确定背景掩码。 |
 | [models/gaussian_model.py](../models/gaussian_model.py) | 管理共享的 canonical 3D Gaussians。初始化点在 `objCorners3DRest` 的轴对齐包围盒内均匀采样。渲染前对 log-scale 和 opacity logit 应用 `exp` 和 `sigmoid`。`--sh-degree` 支持 0–4 阶，默认 0。 |
-| [models/object_pose.py](../models/object_pose.py) | `--pose-opt` 默认关闭。开启时，每个训练帧有一组零初始化的 3 维平移和 6 维旋转残差。沿用 GSplat 的相机局部增量约定，`T_oc' = T_oc @ Delta`，因此渲染使用 `T_co' = Delta.inverse() @ T_co`。 |
+| [models/object_pose.py](../models/object_pose.py) | 新 GSplat 训练默认从第一步优化位姿，`--no-pose-opt` 可冻结。每个训练帧有一组零初始化的 3 维平移和 6 维旋转残差。沿用 GSplat 的相机局部增量约定，`T_oc' = T_oc @ Delta`，因此渲染使用 `T_co' = Delta.inverse() @ T_co`。 |
 | [renderer/gsplat_renderer.py](../renderer/gsplat_renderer.py) | 用 GSplat 针孔路径渲染单帧，把 `T_co` 直接传给 `viewmats`，当前返回 RGB、alpha 和增密所需的 `info`。 |
 | [train.py](../train.py) | 每步渲染一帧并更新共享高斯。可见物体上计算 RGB L1，可见物体与确定背景上计算 alpha L1。两项都跳过手和未知区域。`--densify` 使用 `DefaultStrategy`，位姿使用独立 Adam。 |
 

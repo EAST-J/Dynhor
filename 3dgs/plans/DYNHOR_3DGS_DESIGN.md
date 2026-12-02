@@ -39,7 +39,7 @@
 
 ### 3. 用可微渲染精化位姿
 
-训练可用 `--pose-opt` 打开位姿精化，默认关闭。每个训练帧有一组零初始化的 3 维平移和 6 维旋转残差，按照 GSplat 示例的约定计算 `T_co = Delta.inverse() @ T_co_init`。残差由独立的 Adam 更新，checkpoint 保存残差与优化器状态，残差行顺序对应 `settings.train_ids`。留出帧继续使用原始标注位姿。实验时可先冻结高斯，对一帧加已知的旋转和平移扰动，检查 RGB 或 alpha loss 是否能把位姿拉回参考值。 [GSplat 位姿模块](https://github.com/nerfstudio-project/gsplat/blob/v1.5.3/examples/utils.py#L12)
+新 GSplat 训练默认从第一步优化位姿，可用 `--no-pose-opt` 冻结。Inria 使用固定位姿，续训默认读取 checkpoint 的设置。每个训练帧有一组零初始化的 3 维平移和 6 维旋转残差，按照 GSplat 示例的约定计算 `T_co = Delta.inverse() @ T_co_init`。残差由独立的 Adam 更新，checkpoint 保存残差与优化器状态，残差行顺序对应 `settings.train_ids`。显式留出帧使用原始标注位姿。 [GSplat 位姿模块](https://github.com/nerfstudio-project/gsplat/blob/v1.5.3/examples/utils.py#L12)
 
 从低分辨率开始对齐，再逐步恢复分辨率。RGB、alpha 和可信匹配的收益可分开测。记录初始和精化后的旋转、平移或重投影误差，同时看留出视角，避免把形状吸收位姿误差误判成改进。留出帧若有可信位姿，评估时统一用已对齐的可信外参。若单独拟合留出帧位姿，另行报告这组结果。只用物体像素时，可观测的是相机与物体的相对运动。 [gsplat pose 示例](https://github.com/nerfstudio-project/gsplat/blob/v1.5.3/examples/simple_trainer.py#L397) · [BARF](https://arxiv.org/abs/2104.06405) · [SPARF 的对应点约束](https://github.com/google-research/sparf) · [Dynhor pose 参数](../../instant-nsr-pl/systems/sdf_barf.py#L37)
 
@@ -77,7 +77,7 @@
 ```bash
 /miniconda/envs/trellis/bin/python 3dgs/train.py \
     --data-root ../data/HO3D_v3 --output-dir 3dgs/exps/nd2_2dgs_sh3 \
-    --representation 2dgs --downscale 1 --sh-degree 3 --densify --steps 20000 --export-mesh
+    --representation 2dgs --downscale 1 --sh-degree 3 --densify --steps 20000 --no-pose-opt --export-mesh
 ```
 
 两项几何损失的权重默认为零。可加 `--normal-loss-weight 0.05 --distortion-loss-weight 0.01` 做对照，默认分别在完成 7,000 和 3,000 步后启用。用 `--export-checkpoint` 导出时从 checkpoint 读取表征类型。2DGS 默认融合中值深度，可在另一输出目录指定 `--mesh-depth-mode expected` 导出同一模型的期望深度。两条导出路线都继续保存所选深度推导的相机法线。本机 GSplat 1.5.3 的中值深度是选中面元的中心 Z。
