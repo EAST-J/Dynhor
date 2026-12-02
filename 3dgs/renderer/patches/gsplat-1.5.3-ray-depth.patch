@@ -1,0 +1,632 @@
+diff --git a/gsplat/cuda/_wrapper.py b/gsplat/cuda/_wrapper.py
+index 286685f..b5a3c40 100644
+--- a/gsplat/cuda/_wrapper.py
++++ b/gsplat/cuda/_wrapper.py
+@@ -2236,6 +2236,9 @@ def rasterize_to_pixels_2dgs(
+     packed: bool = False,
+     absgrad: bool = False,
+     distloss: bool = False,
++    use_intersection_depth: bool = False,
++    has_depth_channel: bool = False,
++    near_plane: float = 0.01,
+ ) -> Tuple[Tensor, Tensor]:
+     """Rasterize Gaussians to pixels.
+ 
+@@ -2254,6 +2257,10 @@ def rasterize_to_pixels_2dgs(
+         packed: If True, the input tensors are expected to be packed with shape [nnz, ...]. Default: False.
+         absgrad: If True, the backward pass will compute a `.absgrad` attribute for `means2d`. Default: False.
+ 
++        use_intersection_depth: Use ray-splat camera Z. Default: False.
++        has_depth_channel: If True, the last output channel carries accumulated Z.
++        near_plane: Minimum valid intersection Z when enabled. Default: 0.01.
++
+     Returns:
+         A tuple:
+ 
+@@ -2267,7 +2274,6 @@ def rasterize_to_pixels_2dgs(
+     """
+     image_dims = means2d.shape[:-2]
+     channels = colors.shape[-1]
+-    device = means2d.device
+     if packed:
+         nnz = means2d.size(0)
+         assert means2d.shape == (nnz, 2), means2d.shape
+@@ -2294,7 +2300,7 @@ def rasterize_to_pixels_2dgs(
+         colors = torch.cat(
+             [
+                 colors[..., :-1],
+-                torch.empty(*colors.shape[:-1], padded_channels, device=device),
++                colors.new_zeros((*colors.shape[:-1], padded_channels)),
+                 colors[..., -1:],
+             ],
+             dim=-1,
+@@ -2302,10 +2308,9 @@ def rasterize_to_pixels_2dgs(
+         if backgrounds is not None:
+             backgrounds = torch.cat(
+                 [
+-                    backgrounds,
+-                    torch.zeros(
+-                        *backgrounds.shape[:-1], padded_channels, device=device
+-                    ),
++                    backgrounds[..., :-1],
++                    backgrounds.new_zeros((*backgrounds.shape[:-1], padded_channels)),
++                    backgrounds[..., -1:],
+                 ],
+                 dim=-1,
+             )
+@@ -2341,6 +2346,9 @@ def rasterize_to_pixels_2dgs(
+         flatten_ids.contiguous(),
+         absgrad,
+         distloss,
++        use_intersection_depth,
++        has_depth_channel,
++        near_plane,
+     )
+ 
+     if padded_channels > 0:
+@@ -2457,6 +2465,9 @@ class _RasterizeToPixels2DGS(torch.autograd.Function):
+         flatten_ids: Tensor,
+         absgrad: bool,
+         distloss: bool,
++        use_intersection_depth: bool,
++        has_depth_channel: bool,
++        near_plane: float,
+     ) -> Tuple[Tensor, Tensor]:
+         (
+             render_colors,
+@@ -2479,6 +2490,9 @@ class _RasterizeToPixels2DGS(torch.autograd.Function):
+             tile_size,
+             isect_offsets,
+             flatten_ids,
++            use_intersection_depth,
++            has_depth_channel,
++            near_plane,
+         )
+ 
+         ctx.save_for_backward(
+@@ -2502,6 +2516,9 @@ class _RasterizeToPixels2DGS(torch.autograd.Function):
+         ctx.tile_size = tile_size
+         ctx.absgrad = absgrad
+         ctx.distloss = distloss
++        ctx.use_intersection_depth = use_intersection_depth
++        ctx.has_depth_channel = has_depth_channel
++        ctx.near_plane = near_plane
+ 
+         # double to float
+         render_alphas = render_alphas.float()
+@@ -2566,6 +2583,9 @@ class _RasterizeToPixels2DGS(torch.autograd.Function):
+             tile_size,
+             isect_offsets,
+             flatten_ids,
++            ctx.use_intersection_depth,
++            ctx.has_depth_channel,
++            ctx.near_plane,
+             render_colors,
+             render_alphas,
+             last_ids,
+@@ -2604,4 +2624,7 @@ class _RasterizeToPixels2DGS(torch.autograd.Function):
+             None,
+             None,
+             None,
++            None,
++            None,
++            None,
+         )
+diff --git a/gsplat/cuda/csrc/Rasterization.cpp b/gsplat/cuda/csrc/Rasterization.cpp
+index 69fdbbb..ca7c744 100644
+--- a/gsplat/cuda/csrc/Rasterization.cpp
++++ b/gsplat/cuda/csrc/Rasterization.cpp
+@@ -339,7 +339,10 @@ rasterize_to_pixels_2dgs_fwd(
+     const uint32_t tile_size,
+     // intersections
+     const at::Tensor tile_offsets, // [..., tile_height, tile_width]
+-    const at::Tensor flatten_ids   // [n_isects]
++    const at::Tensor flatten_ids,  // [n_isects]
++    const bool use_intersection_depth,
++    const bool has_depth_channel,
++    const float near_plane
+ ) {
+     DEVICE_GUARD(means2d);
+     CHECK_INPUT(means2d);
+@@ -403,6 +406,9 @@ rasterize_to_pixels_2dgs_fwd(
+             tile_size,                                                         \
+             tile_offsets,                                                      \
+             flatten_ids,                                                       \
++            use_intersection_depth,                                        \
++            has_depth_channel,                                             \
++            near_plane,                                                    \
+             renders,                                                           \
+             alphas,                                                            \
+             render_normals,                                                    \
+@@ -477,6 +483,9 @@ rasterize_to_pixels_2dgs_bwd(
+     // ray_crossions
+     const at::Tensor tile_offsets, // [..., tile_height, tile_width]
+     const at::Tensor flatten_ids,  // [n_isects]
++    const bool use_intersection_depth,
++    const bool has_depth_channel,
++    const float near_plane,
+     // forward outputs
+     const at::Tensor render_colors, // [..., image_height, image_width, channels]
+     const at::Tensor render_alphas, // [..., image_height, image_width, 1]
+@@ -545,6 +554,9 @@ rasterize_to_pixels_2dgs_bwd(
+             tile_size,                                                         \
+             tile_offsets,                                                      \
+             flatten_ids,                                                       \
++            use_intersection_depth,                                        \
++            has_depth_channel,                                             \
++            near_plane,                                                    \
+             render_colors,                                                     \
+             render_alphas,                                                     \
+             last_ids,                                                          \
+diff --git a/gsplat/cuda/csrc/Rasterization.h b/gsplat/cuda/csrc/Rasterization.h
+index aa09959..4e8a3df 100644
+--- a/gsplat/cuda/csrc/Rasterization.h
++++ b/gsplat/cuda/csrc/Rasterization.h
+@@ -116,6 +116,9 @@ void launch_rasterize_to_pixels_2dgs_fwd_kernel(
+     // intersections
+     const at::Tensor tile_offsets, // [..., tile_height, tile_width]
+     const at::Tensor flatten_ids,  // [n_isects]
++    const bool use_intersection_depth,
++    const bool has_depth_channel,
++    const float near_plane,
+     // outputs
+     at::Tensor renders,        // [..., image_height, image_width, channels]
+     at::Tensor alphas,         // [..., image_height, image_width, 1]
+@@ -143,6 +146,9 @@ void launch_rasterize_to_pixels_2dgs_bwd_kernel(
+     // ray_crossions
+     const at::Tensor tile_offsets, // [..., tile_height, tile_width]
+     const at::Tensor flatten_ids,  // [n_isects]
++    const bool use_intersection_depth,
++    const bool has_depth_channel,
++    const float near_plane,
+     // forward outputs
+     const at::Tensor render_colors, // [..., image_height, image_width, CDIM]
+     const at::Tensor render_alphas, // [..., image_height, image_width, 1]
+diff --git a/gsplat/cuda/csrc/RasterizeToPixels2DGSBwd.cu b/gsplat/cuda/csrc/RasterizeToPixels2DGSBwd.cu
+index a483d9a..277cbe2 100644
+--- a/gsplat/cuda/csrc/RasterizeToPixels2DGSBwd.cu
++++ b/gsplat/cuda/csrc/RasterizeToPixels2DGSBwd.cu
+@@ -18,6 +18,9 @@ __global__ void rasterize_to_pixels_2dgs_bwd_kernel(
+     const uint32_t N,        // number of gaussians
+     const uint32_t n_isects, // number of ray-primitive intersections.
+     const bool packed,       // whether the input tensors are packed
++    const bool use_intersection_depth,
++    const bool has_depth_channel,
++    const float near_plane,
+     // fwd inputs
+     const vec2
+         *__restrict__ means2d, // Projected Gaussian means. [..., N, 2] if
+@@ -218,10 +221,13 @@ __global__ void rasterize_to_pixels_2dgs_bwd_kernel(
+     float v_distort = 0.f;
+     float accum_d, accum_w;
+     float accum_d_buffer, accum_w_buffer, distort_buffer;
+-    if (v_render_distort != nullptr) {
++    if (v_render_distort != nullptr && (!use_intersection_depth || has_depth_channel)) {
+         v_distort = v_render_distort[pix_id];
+-        // last channel of render_colors is accumulated depth
++        // The accumulated depth includes any background term.
+         accum_d_buffer = render_colors[pix_id * CDIM + CDIM - 1];
++        if (use_intersection_depth && backgrounds != nullptr) {
++            accum_d_buffer -= T_final * backgrounds[CDIM - 1];
++        }
+         accum_d = accum_d_buffer;
+         accum_w_buffer = render_alphas[pix_id];
+         accum_w = accum_w_buffer;
+@@ -347,6 +353,7 @@ __global__ void rasterize_to_pixels_2dgs_bwd_kernel(
+             vec3 ray_cross; // ray cross product, the ray of plane intersection,
+                             // per pixel
+             vec3 w_M; // depth component of the ray transform matrix, per pixel
++            float hit_z = 0.f;
+ 
+             /**
+              * ==================================================
+@@ -373,6 +380,11 @@ __global__ void rasterize_to_pixels_2dgs_bwd_kernel(
+                     valid = false;
+                 s = {ray_cross.x / ray_cross.z, ray_cross.y / ray_cross.z};
+ 
++                if (use_intersection_depth) {
++                    hit_z = s.x * w_M.x + s.y * w_M.y + w_M.z;
++                    valid = valid && isfinite(hit_z) && hit_z >= near_plane;
++                }
++
+                 // GAUSSIAN KERNEL EVALUATION
+                 gauss_weight_3d = s.x * s.x + s.y * s.y;
+                 d = {xy_opac.x - px, xy_opac.y - py};
+@@ -434,11 +446,16 @@ __global__ void rasterize_to_pixels_2dgs_bwd_kernel(
+              */
+             if (valid) {
+ 
+-                // gradient contribution from median depth
++                const float *values = rgbs_batch + t * CDIM;
++                const float depth = use_intersection_depth ? hit_z : values[CDIM - 1];
++                const bool ray_depth_channel = use_intersection_depth && has_depth_channel;
++                float v_depth = 0.f;
+                 if (batch_end - t == median_idx) {
+-                    // v_median is a special gradient input from forward pass
+-                    // not yet clear what this is for
+-                    v_rgb_local[CDIM - 1] += v_median;
++                    if (use_intersection_depth) {
++                        v_depth = v_median;
++                    } else {
++                        v_rgb_local[CDIM - 1] = v_median;
++                    }
+                 }
+ 
+                 /**
+@@ -459,7 +476,11 @@ __global__ void rasterize_to_pixels_2dgs_bwd_kernel(
+                 const float fac = alpha * T;
+ #pragma unroll
+                 for (uint32_t k = 0; k < CDIM; ++k) {
+-                    v_rgb_local[k] += fac * v_render_c[k];
++                    if (ray_depth_channel && k == CDIM - 1) {
++                        v_depth += fac * v_render_c[k];
++                    } else {
++                        v_rgb_local[k] += fac * v_render_c[k];
++                    }
+                 }
+ 
+                 // contribution from this pixel to alpha
+@@ -468,8 +489,9 @@ __global__ void rasterize_to_pixels_2dgs_bwd_kernel(
+                 // symbolic differentiation of a_i with respect to c_out
+                 float v_alpha = 0.f;
+                 for (uint32_t k = 0; k < CDIM; ++k) {
+-                    v_alpha += (rgbs_batch[t * CDIM + k] * T - buffer[k] * ra) *
+-                               v_render_c[k];
++                    const float value = ray_depth_channel && k == CDIM - 1 ? depth : values[k];
++                    v_alpha += (value * T - buffer[k] * ra) * v_render_c[k];
++                    buffer[k] += value * fac;
+                 }
+ 
+ /*
+@@ -508,9 +530,7 @@ __global__ void rasterize_to_pixels_2dgs_bwd_kernel(
+                 }
+ 
+                 // contribution from distortion
+-                if (v_render_distort != nullptr) {
+-                    // last channel of colors is depth
+-                    float depth = rgbs_batch[t * CDIM + CDIM - 1];
++                if (v_distort != 0.f) {
+                     float dl_dw =
+                         2.0f *
+                         (2.0f * (depth * accum_w_buffer - accum_d_buffer) +
+@@ -520,84 +540,49 @@ __global__ void rasterize_to_pixels_2dgs_bwd_kernel(
+                     accum_d_buffer -= fac * depth;
+                     accum_w_buffer -= fac;
+                     distort_buffer += dl_dw * fac;
+-                    // df / d(depth). put it in the last channel of v_rgb
+-                    v_rgb_local[CDIM - 1] += 2.0f * fac *
+-                                             (2.0f - 2.0f * T - accum_w + fac) *
+-                                             v_distort;
++                    const float v_distort_depth = 2.0f * fac *
++                        (2.0f - 2.0f * T - accum_w + fac) * v_distort;
++                    if (use_intersection_depth) {
++                        v_depth += v_distort_depth;
++                    } else {
++                        v_rgb_local[CDIM - 1] += v_distort_depth;
++                    }
+                 }
+ 
+-                /** ==================================================
+-                 * 2DGS backward pass: compute gradients of d_out / d_G_i and
+-                 * d_G_i w.r.t geometry parameters
+-                 * ==================================================
+-                 */
+-                if (opac * vis <= 0.999f) {
+-                    float v_depth = 0.f;
+-                    // d(a_i * G_i) / d(G_i) = a_i
+-                    const float v_G = opac * v_alpha;
+-
+-                    // case 1: in the forward pass, the proper ray-primitive
+-                    // intersection is used
+-                    if (gauss_weight_3d <= gauss_weight_2d) {
+-
+-                        // derivative of G_i w.r.t. ray-primitive intersection
+-                        // uv coordinates
+-                        const vec2 v_s = {
+-                            v_G * -vis * s.x + v_depth * w_M.x,
+-                            v_G * -vis * s.y + v_depth * w_M.y
+-                        };
+-
+-                        // backward through the projective transform
+-                        // @see rasterize_to_pixels_2dgs_fwd.cu to understand
+-                        // what is going on here
+-                        const vec3 v_z_w_M = {s.x, s.y, 1.0};
+-                        const float v_sx_pz = v_s.x / ray_cross.z;
+-                        const float v_sy_pz = v_s.y / ray_cross.z;
+-                        const vec3 v_ray_cross = {
+-                            v_sx_pz, v_sy_pz, -(v_sx_pz * s.x + v_sy_pz * s.y)
+-                        };
+-                        const vec3 v_h_u = glm::cross(h_v, v_ray_cross);
+-                        const vec3 v_h_v = glm::cross(v_ray_cross, h_u);
+-
+-                        // derivative of ray-primitive intersection uv
+-                        // coordinates w.r.t. transformation (geometry)
+-                        // coefficients
+-                        v_u_M_local = {-v_h_u.x, -v_h_u.y, -v_h_u.z};
+-                        v_v_M_local = {-v_h_v.x, -v_h_v.y, -v_h_v.z};
+-                        v_w_M_local = {
+-                            px * v_h_u.x + py * v_h_v.x + v_depth * v_z_w_M.x,
+-                            px * v_h_u.y + py * v_h_v.y + v_depth * v_z_w_M.y,
+-                            px * v_h_u.z + py * v_h_v.z + v_depth * v_z_w_M.z
+-                        };
+-
+-                        // case 2: in the forward pass, the 2D gaussian
+-                        // projected gaussian weight is used
+-                    } else {
+-                        // computing the derivative of G_i w.r.t. 2d projected
+-                        // gaussian parameters (trivial)
+-                        const float v_G_ddelx =
+-                            -vis * FILTER_INV_SQUARE_2DGS * d.x;
+-                        const float v_G_ddely =
+-                            -vis * FILTER_INV_SQUARE_2DGS * d.y;
+-                        v_xy_local = {v_G * v_G_ddelx, v_G * v_G_ddely};
++                const bool plane_footprint = gauss_weight_3d <= gauss_weight_2d;
++                const bool alpha_unclamped = opac * vis <= 0.999f;
++                const float footprint_grad = alpha_unclamped ? opac * v_alpha * -vis : 0.f;
++                if ((alpha_unclamped && plane_footprint) || v_depth != 0.f) {
++                    // The ray hit stays differentiable when alpha is saturated or
++                    // its weight comes from the projected (low-pass) footprint.
++                    const float v_plane = plane_footprint ? footprint_grad : 0.f;
++                    const vec2 v_s = {
++                        v_plane * s.x + v_depth * w_M.x,
++                        v_plane * s.y + v_depth * w_M.y
++                    };
++                    const float v_sx_pz = v_s.x / ray_cross.z;
++                    const float v_sy_pz = v_s.y / ray_cross.z;
++                    const vec3 v_ray_cross = {
++                        v_sx_pz, v_sy_pz, -(v_sx_pz * s.x + v_sy_pz * s.y)
++                    };
++                    const vec3 v_h_u = glm::cross(h_v, v_ray_cross);
++                    const vec3 v_h_v = glm::cross(v_ray_cross, h_u);
++
++                    v_u_M_local = -v_h_u;
++                    v_v_M_local = -v_h_v;
++                    v_w_M_local = px * v_h_u + py * v_h_v +
++                                  v_depth * vec3(s.x, s.y, 1.0f);
++                }
++                if (alpha_unclamped) {
++                    if (!plane_footprint) {
++                        v_xy_local = footprint_grad * FILTER_INV_SQUARE_2DGS * d;
+                         if (v_means2d_abs != nullptr) {
+-                            v_xy_abs_local = {
+-                                abs(v_xy_local.x), abs(v_xy_local.y)
+-                            };
++                            v_xy_abs_local = glm::abs(v_xy_local);
+                         }
+                     }
+                     v_opacity_local = vis * v_alpha;
+                 }
+ 
+-/**
+- * Update the cumulative "later" gaussian contributions, used in derivatives of
+- * render with respect to alphas
+- */
+-#pragma unroll
+-                for (uint32_t k = 0; k < CDIM; ++k) {
+-                    buffer[k] += rgbs_batch[t * CDIM + k] * fac;
+-                }
+-
+ /**
+  * Update the cumulative "later" gaussian contributions, used in derivatives of
+  * output normals w.r.t. alphas
+@@ -699,6 +684,9 @@ void launch_rasterize_to_pixels_2dgs_bwd_kernel(
+     // ray_crossions
+     const at::Tensor tile_offsets, // [..., tile_height, tile_width]
+     const at::Tensor flatten_ids,  // [n_isects]
++    const bool use_intersection_depth,
++    const bool has_depth_channel,
++    const float near_plane,
+     // forward outputs
+     const at::Tensor render_colors, // [..., image_height, image_width, CDIM]
+     const at::Tensor render_alphas, // [..., image_height, image_width, 1]
+@@ -763,6 +751,9 @@ void launch_rasterize_to_pixels_2dgs_bwd_kernel(
+             N,
+             n_isects,
+             packed,
++            use_intersection_depth,
++            has_depth_channel,
++            near_plane,
+             reinterpret_cast<vec2 *>(means2d.data_ptr<float>()),
+             ray_transforms.data_ptr<float>(),
+             colors.data_ptr<float>(),
+@@ -819,6 +810,9 @@ void launch_rasterize_to_pixels_2dgs_bwd_kernel(
+         const uint32_t tile_size,                                              \
+         const at::Tensor tile_offsets,                                         \
+         const at::Tensor flatten_ids,                                          \
++        const bool use_intersection_depth,                                 \
++        const bool has_depth_channel,                                      \
++        const float near_plane,                                            \
+         const at::Tensor render_colors,                                        \
+         const at::Tensor render_alphas,                                        \
+         const at::Tensor last_ids,                                             \
+diff --git a/gsplat/cuda/csrc/RasterizeToPixels2DGSFwd.cu b/gsplat/cuda/csrc/RasterizeToPixels2DGSFwd.cu
+index 9f84dc5..b63e7f2 100644
+--- a/gsplat/cuda/csrc/RasterizeToPixels2DGSFwd.cu
++++ b/gsplat/cuda/csrc/RasterizeToPixels2DGSFwd.cu
+@@ -20,6 +20,9 @@ __global__ void rasterize_to_pixels_2dgs_fwd_kernel(
+     const uint32_t N,        // number of gaussians
+     const uint32_t n_isects, // number of ray-primitive intersections.
+     const bool packed,       // whether the input tensors are packed
++    const bool use_intersection_depth,
++    const bool has_depth_channel,
++    const float near_plane,
+     const vec2
+         *__restrict__ means2d, // Projected Gaussian means. [..., N, 2] if
+                                // packed is False, [nnz, 2] if packed is True.
+@@ -210,7 +213,7 @@ __global__ void rasterize_to_pixels_2dgs_fwd_kernel(
+ 
+     // keep track of median depth contribution
+     float median_depth = 0.f;
+-    uint32_t median_idx = 0.f;
++    uint32_t median_idx = 0;
+ 
+     /**
+      * ==============================
+@@ -342,6 +345,14 @@ __global__ void rasterize_to_pixels_2dgs_fwd_kernel(
+             const vec2 s =
+                 vec2(ray_cross.x / ray_cross.z, ray_cross.y / ray_cross.z);
+ 
++            // The last row of KWH maps the local hit to camera-space Z.
++            const float hit_z = use_intersection_depth
++                ? s.x * w_M.x + s.y * w_M.y + w_M.z
++                : 0.f;
++            if (use_intersection_depth && (!isfinite(hit_z) || hit_z < near_plane)) {
++                continue;
++            }
++
+             // IMPORTANT: This is where the gaussian kernel is evaluated!!!!!
+ 
+             // point of interseciton in uv space
+@@ -375,9 +386,12 @@ __global__ void rasterize_to_pixels_2dgs_fwd_kernel(
+             int32_t g = id_batch[t];
+             const float vis = alpha * T;
+             const float *c_ptr = colors + g * CDIM;
++            const float depth = use_intersection_depth ? hit_z : c_ptr[CDIM - 1];
++            const bool ray_depth_channel = use_intersection_depth && has_depth_channel;
+ #pragma unroll
+             for (uint32_t k = 0; k < CDIM; ++k) {
+-                pix_out[k] += c_ptr[k] * vis;
++                const float value = ray_depth_channel && k == CDIM - 1 ? depth : c_ptr[k];
++                pix_out[k] += value * vis;
+             }
+ 
+             const float *n_ptr = normals + g * 3;
+@@ -386,9 +400,7 @@ __global__ void rasterize_to_pixels_2dgs_fwd_kernel(
+                 normal_out[k] += n_ptr[k] * vis;
+             }
+ 
+-            if (render_distort != nullptr) {
+-                // the last channel of colors is depth
+-                const float depth = c_ptr[CDIM - 1];
++            if (render_distort != nullptr && (!use_intersection_depth || has_depth_channel)) {
+                 // in nerfacc, loss_bi_0 = weights * t_mids *
+                 // exclusive_sum(weights)
+                 const float distort_bi_0 = vis * depth * (1.0f - T);
+@@ -401,7 +413,7 @@ __global__ void rasterize_to_pixels_2dgs_fwd_kernel(
+ 
+             // compute median depth
+             if (T > 0.5) {
+-                median_depth = c_ptr[CDIM - 1];
++                median_depth = depth;
+                 median_idx = batch_start + t;
+             }
+ 
+@@ -457,6 +469,9 @@ void launch_rasterize_to_pixels_2dgs_fwd_kernel(
+     // intersections
+     const at::Tensor tile_offsets, // [..., tile_height, tile_width]
+     const at::Tensor flatten_ids,  // [n_isects]
++    const bool use_intersection_depth,
++    const bool has_depth_channel,
++    const float near_plane,
+     // outputs
+     at::Tensor renders,        // [..., image_height, image_width, channels]
+     at::Tensor alphas,         // [..., image_height, image_width]
+@@ -504,6 +519,9 @@ void launch_rasterize_to_pixels_2dgs_fwd_kernel(
+             N,
+             n_isects,
+             packed,
++            use_intersection_depth,
++            has_depth_channel,
++            near_plane,
+             reinterpret_cast<vec2 *>(means2d.data_ptr<float>()),
+             ray_transforms.data_ptr<float>(),
+             colors.data_ptr<float>(),
+@@ -546,6 +564,9 @@ void launch_rasterize_to_pixels_2dgs_fwd_kernel(
+         uint32_t tile_size,                                                    \
+         const at::Tensor tile_offsets,                                         \
+         const at::Tensor flatten_ids,                                          \
++        const bool use_intersection_depth,                                 \
++        const bool has_depth_channel,                                      \
++        const float near_plane,                                            \
+         at::Tensor renders,                                                    \
+         at::Tensor alphas,                                                     \
+         at::Tensor render_normals,                                             \
+diff --git a/gsplat/cuda/include/Ops.h b/gsplat/cuda/include/Ops.h
+index 3638a13..3cf81ee 100644
+--- a/gsplat/cuda/include/Ops.h
++++ b/gsplat/cuda/include/Ops.h
+@@ -400,7 +400,10 @@ rasterize_to_pixels_2dgs_fwd(
+     const uint32_t tile_size,
+     // intersections
+     const at::Tensor tile_offsets, // [..., tile_height, tile_width]
+-    const at::Tensor flatten_ids   // [n_isects]
++    const at::Tensor flatten_ids,  // [n_isects]
++    const bool use_intersection_depth,
++    const bool has_depth_channel,
++    const float near_plane
+ );
+ std::tuple<
+     at::Tensor,
+@@ -427,6 +430,9 @@ rasterize_to_pixels_2dgs_bwd(
+     // ray_crossions
+     const at::Tensor tile_offsets, // [..., tile_height, tile_width]
+     const at::Tensor flatten_ids,  // [n_isects]
++    const bool use_intersection_depth,
++    const bool has_depth_channel,
++    const float near_plane,
+     // forward outputs
+     const at::Tensor render_colors, // [..., image_height, image_width, COLOR_DIM]
+     const at::Tensor render_alphas, // [..., image_height, image_width, 1]
+diff --git a/gsplat/rendering.py b/gsplat/rendering.py
+index 2054fed..c495311 100644
+--- a/gsplat/rendering.py
++++ b/gsplat/rendering.py
+@@ -1290,6 +1290,7 @@ def rasterization_2dgs(
+     absgrad: bool = False,
+     distloss: bool = False,
+     depth_mode: Literal["expected", "median"] = "expected",
++    use_intersection_depth: bool = False,
+ ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Dict]:
+     """Rasterize a set of 2D Gaussians (N) to a batch of image planes (C).
+ 
+@@ -1337,6 +1338,8 @@ def rasterization_2dgs(
+             will be done looply in chunks.
+         distloss: If true, use distortion regularization to get better geometry detail.
+         depth_mode: render depth mode. Choose from expected depth and median depth.
++        use_intersection_depth: Use ray-splat camera Z for depth, median and distortion.
++            Projection and tile sorting still use center Z. Default is False.
+ 
+     Returns:
+         A tuple:
+@@ -1532,16 +1535,21 @@ def rasterization_2dgs(
+         # make it apple-to-apple with Inria's CUDA Backend.
+         colors = torch.clamp_min(colors + 0.5, 0.0)
+ 
+-    # Rasterize to pixels
++    # The intersection-depth kernel obtains Z directly from the ray transform.
++    has_depth_channel = render_mode != "RGB"
++    if has_depth_channel:
++        depth_values = torch.zeros_like(depths) if use_intersection_depth else depths
+     if render_mode in ["RGB+D", "RGB+ED"]:
+-        colors = torch.cat((colors, depths[..., None]), dim=-1)
++        colors = torch.cat((colors, depth_values[..., None]), dim=-1)
+ 
+         if backgrounds is not None:
+             backgrounds = torch.cat(
+                 (backgrounds, torch.zeros_like(backgrounds[..., :1])), dim=-1
+             )
+     elif render_mode in ["D", "ED"]:
+-        colors = depths[..., None]
++        colors = depth_values[..., None]
++        if use_intersection_depth and backgrounds is not None:
++            backgrounds = torch.zeros_like(backgrounds[..., :1])
+     else:  # RGB
+         pass
+ 
+@@ -1567,6 +1575,9 @@ def rasterization_2dgs(
+         packed=packed,
+         absgrad=absgrad,
+         distloss=distloss,
++        use_intersection_depth=use_intersection_depth,
++        has_depth_channel=has_depth_channel,
++        near_plane=near_plane,
+     )
+     render_normals_from_depth = None
+     if render_mode in ["ED", "RGB+ED"]:
+diff --git a/gsplat/version.py b/gsplat/version.py
+index a06ff4e..271f339 100644
+--- a/gsplat/version.py
++++ b/gsplat/version.py
+@@ -1 +1 @@
+-__version__ = "1.5.3"
++__version__ = "1.5.3+dynhor.raydepth1"

@@ -1,0 +1,53 @@
+diff --git a/cuda_rasterizer/backward.cu b/cuda_rasterizer/backward.cu
+--- a/cuda_rasterizer/backward.cu
++++ b/cuda_rasterizer/backward.cu
+@@ -396,11 +396,13 @@
+ 			dL_dz += alpha * T * dL_ddepth; 
+ #endif
+ 
+-			if (rho3d <= rho2d) {
+-				// Update gradients w.r.t. covariance of Gaussian 3x3 (T)
++			const bool use_plane_footprint = rho3d <= rho2d;
++			// The pixel still samples ray-plane depth when the 2D filter sets its opacity.
++			if (use_plane_footprint || dL_dz != 0.0f) {
++				const float footprint_grad = use_plane_footprint ? -G * dL_dG : 0.0f;
+ 				const float2 dL_ds = {
+-					dL_dG * -G * s.x + dL_dz * Tw.x,
+-					dL_dG * -G * s.y + dL_dz * Tw.y
++					footprint_grad * s.x + dL_dz * Tw.x,
++					footprint_grad * s.y + dL_dz * Tw.y
+ 				};
+ 				const float3 dz_dTw = {s.x, s.y, 1.0};
+ 				const float dsx_pz = dL_ds.x / p.z;
+@@ -427,16 +429,13 @@
+ 				atomicAdd(&dL_dtransMat[global_id * 9 + 6],  dL_dTw.x);
+ 				atomicAdd(&dL_dtransMat[global_id * 9 + 7],  dL_dTw.y);
+ 				atomicAdd(&dL_dtransMat[global_id * 9 + 8],  dL_dTw.z);
+-			} else {
+-				// // Update gradients w.r.t. center of Gaussian 2D mean position
++			}
++			if (!use_plane_footprint) {
++				// Update gradients w.r.t. the 2D filter center.
+ 				const float dG_ddelx = -G * FilterInvSquare * d.x;
+ 				const float dG_ddely = -G * FilterInvSquare * d.y;
+ 				atomicAdd(&dL_dmean2D[global_id].x, dL_dG * dG_ddelx); // not scaled
+ 				atomicAdd(&dL_dmean2D[global_id].y, dL_dG * dG_ddely); // not scaled
+-				// // Propagate the gradients of depth
+-				atomicAdd(&dL_dtransMat[global_id * 9 + 6],  s.x * dL_dz);
+-				atomicAdd(&dL_dtransMat[global_id * 9 + 7],  s.y * dL_dz);
+-				atomicAdd(&dL_dtransMat[global_id * 9 + 8],  dL_dz);
+ 			}
+ 
+ 			// Update gradients w.r.t. opacity of the Gaussian
+diff --git a/setup.py b/setup.py
+--- a/setup.py
++++ b/setup.py
+@@ -17,7 +17,7 @@
+ setup(
+     name="diff_surfel_rasterization",
+     packages=['diff_surfel_rasterization'],
+-    version='0.0.1',
++    version='0.0.1+e0ed020.dynhor1',
+     ext_modules=[
+         CUDAExtension(
+             name="diff_surfel_rasterization._C",

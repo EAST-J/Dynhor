@@ -1,5 +1,8 @@
 __pycache__/
 exps/
 data/
-exp/
+exp*/
 runs/
+tmp*
+*scripts*
+*logs*/
